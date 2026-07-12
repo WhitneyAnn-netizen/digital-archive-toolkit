@@ -1,504 +1,650 @@
-import csv
-import hashlib
 import os
 import shutil
 import subprocess
 import threading
 from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
 import customtkinter as ctk
 
+from modules.settings import get_setting
+
+try:
+    from PIL import Image, UnidentifiedImageError
+except ImportError:
+    Image = None
+    UnidentifiedImageError = OSError
 
 PHOTO_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp"
 }
-
 VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".wmv", ".3gp"
 }
 
-MEDIA_EXTENSIONS = PHOTO_EXTENSIONS.union(VIDEO_EXTENSIONS)
-
-PROJECT_OUTPUT_FOLDER = Path(r"C:\Archive\Projects\Digital Archive Toolkit\output")
-PHONE_REPORTS_FOLDER = PROJECT_OUTPUT_FOLDER / "Phone Import Reports"
-
-COMMON_PHONE_FOLDERS = [
-    "DCIM", "Pictures", "Movies", "Camera", "Screenshots", "Download", "Downloads"
-]
-
-LAST_PHONE_SOURCE = {"path": str(Path.home())}
-LAST_LIBRARY_FOLDER = {"path": str(Path.home())}
+DEFAULT_OUTPUT_FOLDER = Path(
+    r"C:\Archive\Projects\Digital Archive Toolkit\output"
+)
+LAST_PHONE_FOLDER = {"path": str(Path.home())}
 
 
-def ensure_folder(path):
-    Path(path).mkdir(parents=True, exist_ok=True)
+def get_output_folder():
+    configured = get_setting("output_folder", str(DEFAULT_OUTPUT_FOLDER))
+    return Path(configured)
 
 
-def open_folder(path):
-    ensure_folder(path)
-    subprocess.Popen(["explorer", str(path)])
+def get_phone_output_folder():
+    return get_output_folder() / "Phones"
+
+DEFAULT_IGNORED_FOLDER_NAMES = {
+    ".thumbnails",
+    "thumbnails",
+    "thumbnail",
+    "cache",
+    ".cache",
+    "tmp",
+    "temp",
+    "logs",
+    "obb",
+    "__pycache__",
+}
 
 
-def is_media_file(path):
-    return Path(path).suffix.lower() in MEDIA_EXTENSIONS
+def get_ignored_folder_names():
+    configured = get_setting("ignored_folders", [])
+
+    names = {
+        str(name).strip().lower()
+        for name in configured
+        if str(name).strip()
+    }
+
+    return DEFAULT_IGNORED_FOLDER_NAMES.union(names)
+
+IGNORED_PATH_PARTS = {
+    ("android", "data"),
+    ("android", "obb"),
+}
 
 
-def media_type_for(path):
-    suffix = Path(path).suffix.lower()
-    if suffix in PHOTO_EXTENSIONS:
-        return "Photo"
-    if suffix in VIDEO_EXTENSIONS:
-        return "Video"
-    return "Other"
+@dataclass
+class PhoneScanResult:
+    total_files: int = 0
+    photos: int = 0
+    videos: int = 0
+    other: int = 0
+    device_type: str = "Unknown phone or folder"
+    ignored_folders: dict = None
+    live_photo_pairs: int = 0
+    live_photo_pairs: int = 0
+
+    @property
+    def media(self):
+        return self.photos + self.videos
 
 
-def format_bytes(size):
-    size = float(size)
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if size < 1024:
-            return f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} PB"
+@dataclass
+class PhoneImportResult:
+    imported: int = 0
+    skipped: int = 0
+    renamed_duplicates: int = 0
+    cancelled: bool = False
+    ignored_folders: dict = None
 
 
-def safe_stat(path):
+def ensure_output_folder():
+    get_phone_output_folder().mkdir(parents=True, exist_ok=True)
+
+
+def open_output_folder():
+    ensure_output_folder()
+    subprocess.Popen(["explorer", str(get_phone_output_folder())])
+
+
+def is_photo(filename):
+    return Path(filename).suffix.lower() in PHOTO_EXTENSIONS
+
+
+def is_video(filename):
+    return Path(filename).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def is_media(filename):
+    return is_photo(filename) or is_video(filename)
+
+
+def safe_folder_name(name):
+    cleaned = "".join("_" if char in '<>:"/\\|?*' else char for char in name).strip()
+    return cleaned or "Phone Import"
+
+
+def unique_destination_path(folder, filename):
+    destination = folder / filename
+
+    if not destination.exists():
+        return destination, False
+
+    stem = destination.stem
+    suffix = destination.suffix
+    counter = 1
+
+    while True:
+        new_destination = folder / f"{stem}_{counter}{suffix}"
+        if not new_destination.exists():
+            return new_destination, True
+        counter += 1
+
+
+
+def detect_device_type(folder_path):
+    folder = Path(folder_path)
+
     try:
-        return Path(path).stat()
-    except Exception:
+        child_names = {item.name.lower() for item in folder.iterdir()}
+    except (OSError, PermissionError):
+        child_names = set()
+
+    path_text = str(folder).lower()
+    folder_name = folder.name.lower()
+
+    if "iphone" in path_text or any(
+        name.startswith(("100apple", "101apple", "102apple", "103apple"))
+        for name in child_names
+    ):
+        return "Apple iPhone"
+
+    if "dcim" in child_names:
+        try:
+            dcim_folder = next(
+                item for item in folder.iterdir() if item.name.lower() == "dcim"
+            )
+            dcim_children = {item.name.lower() for item in dcim_folder.iterdir()}
+        except (OSError, PermissionError, StopIteration):
+            dcim_children = set()
+
+        if any(
+            name.startswith(("100apple", "101apple", "102apple", "103apple"))
+            for name in dcim_children
+        ):
+            return "Apple iPhone"
+
+        if "camera" in dcim_children or "screenshots" in dcim_children:
+            return "Android phone"
+
+        return "Phone DCIM folder"
+
+    if folder_name in {"dcim", "camera"}:
+        if any(
+            name.startswith(("100apple", "101apple", "102apple", "103apple"))
+            for name in child_names
+        ):
+            return "Apple iPhone"
+        return "Phone camera folder"
+
+    if any(marker in path_text for marker in ("android", "camera", "pictures", "screenshots")):
+        return "Android phone"
+
+    return "Unknown phone or folder"
+
+
+MONTH_NAMES = {
+    1: "01 January",
+    2: "02 February",
+    3: "03 March",
+    4: "04 April",
+    5: "05 May",
+    6: "06 June",
+    7: "07 July",
+    8: "08 August",
+    9: "09 September",
+    10: "10 October",
+    11: "11 November",
+    12: "12 December",
+}
+
+
+def read_photo_capture_date(file_path):
+    if Image is None:
+        return None
+
+    try:
+        with Image.open(file_path) as image:
+            exif = image.getexif()
+            if not exif:
+                return None
+
+            for tag_id in (36867, 36868, 306):
+                raw_value = exif.get(tag_id)
+                if not raw_value:
+                    continue
+
+                value = str(raw_value).strip()
+                for date_format in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+                    try:
+                        return datetime.strptime(value, date_format)
+                    except ValueError:
+                        continue
+    except (OSError, UnidentifiedImageError, ValueError, TypeError):
+        return None
+
+    return None
+
+
+def read_file_date(file_path):
+    if is_photo(file_path.name):
+        capture_date = read_photo_capture_date(file_path)
+        if capture_date is not None:
+            return capture_date
+
+    try:
+        timestamp = file_path.stat().st_mtime
+        if timestamp <= 0:
+            return None
+        return datetime.fromtimestamp(timestamp)
+    except (OSError, OverflowError, ValueError):
         return None
 
 
-def file_hash(path, cancel_event=None, chunk_size=1024 * 1024):
-    hasher = hashlib.sha256()
-    with open(path, "rb") as file:
-        while True:
-            if cancel_event and cancel_event.is_set():
-                return None
-            chunk = file.read(chunk_size)
-            if not chunk:
-                break
-            hasher.update(chunk)
-    return hasher.hexdigest()
+def dated_destination_folder(import_output, file_path, date_override=None):
+    file_date = date_override if date_override is not None else read_file_date(file_path)
+
+    if file_date is None:
+        return import_output / "Unknown Date"
+
+    return import_output / str(file_date.year) / MONTH_NAMES[file_date.month]
 
 
-def destination_folder_for(library_folder, source_file):
-    stat = safe_stat(source_file)
-    year = datetime.fromtimestamp(stat.st_mtime).strftime("%Y") if stat else "Unknown Year"
-    media_type = media_type_for(source_file)
-    return Path(library_folder) / year / f"{media_type}s"
+
+def ignored_folder_label(folder_path):
+    path = Path(folder_path)
+    lowered_parts = tuple(part.lower() for part in path.parts)
+
+    for ignored_parts in IGNORED_PATH_PARTS:
+        ignored_length = len(ignored_parts)
+        if lowered_parts[-ignored_length:] == ignored_parts:
+            return "\\".join(ignored_parts)
+
+    return path.name
 
 
-def unique_destination_path(destination_folder, filename):
-    destination_folder = Path(destination_folder)
-    base = Path(filename).stem
-    suffix = Path(filename).suffix
-    candidate = destination_folder / filename
-    counter = 1
-    while candidate.exists():
-        candidate = destination_folder / f"{base}_{counter}{suffix}"
-        counter += 1
-    return candidate
+def format_ignored_folders(ignored_folders):
+    if not ignored_folders:
+        return "Ignored folders: none found"
+
+    lines = ["Ignored folders:"]
+    for folder_name, count in sorted(
+        ignored_folders.items(),
+        key=lambda item: item[0].lower(),
+    ):
+        lines.append(f"• {folder_name} ({count})")
+
+    return "\n".join(lines)
+
+def should_ignore_folder(folder_path):
+    path = Path(folder_path)
+    lowered_parts = tuple(part.lower() for part in path.parts)
+
+    if path.name.lower() in get_ignored_folder_names():
+        return True
+
+    for ignored_parts in IGNORED_PATH_PARTS:
+        ignored_length = len(ignored_parts)
+        if lowered_parts[-ignored_length:] == ignored_parts:
+            return True
+
+    return False
 
 
-def scan_media_files(folder_path, cancel_event):
-    media_files = []
-    for root, dirs, files in os.walk(folder_path):
-        if cancel_event.is_set():
-            break
+def remove_ignored_subfolders(current_root, subfolders, ignored_folders=None):
+    kept = []
+
+    for folder_name in subfolders:
+        candidate = Path(current_root) / folder_name
+
+        if should_ignore_folder(candidate):
+            if ignored_folders is not None:
+                label = ignored_folder_label(candidate)
+                ignored_folders[label] = ignored_folders.get(label, 0) + 1
+            continue
+
+        kept.append(folder_name)
+
+    subfolders[:] = kept
+
+
+LIVE_PHOTO_IMAGE_EXTENSIONS = {".heic", ".jpg", ".jpeg"}
+
+
+def live_photo_pair_key(file_path):
+    path = Path(file_path)
+    return path.parent, path.stem.lower()
+
+
+def find_live_photo_pairs(file_paths):
+    grouped = {}
+
+    for file_path in file_paths:
+        path = Path(file_path)
+        key = live_photo_pair_key(path)
+        entry = grouped.setdefault(key, {"images": [], "videos": []})
+
+        if path.suffix.lower() in LIVE_PHOTO_IMAGE_EXTENSIONS:
+            entry["images"].append(path)
+        elif path.suffix.lower() == ".mov":
+            entry["videos"].append(path)
+
+    pair_dates = {}
+
+    for entry in grouped.values():
+        if not entry["images"] or not entry["videos"]:
+            continue
+
+        still_image = sorted(entry["images"], key=lambda item: item.name.lower())[0]
+        pair_date = read_file_date(still_image)
+
+        for item in entry["images"] + entry["videos"]:
+            pair_dates[item] = pair_date
+
+    return pair_dates
+
+
+def count_live_photo_pairs(file_paths):
+    pair_members = find_live_photo_pairs(file_paths)
+    return len({live_photo_pair_key(file_path) for file_path in pair_members})
+
+def scan_phone_folder(folder_path):
+    result = PhoneScanResult(
+        device_type=detect_device_type(folder_path),
+        ignored_folders={},
+    )
+    visible_files = []
+
+    for root, subfolders, files in os.walk(folder_path):
+        remove_ignored_subfolders(root, subfolders, result.ignored_folders)
+
         for filename in files:
-            if cancel_event.is_set():
-                break
             file_path = Path(root) / filename
-            if is_media_file(file_path):
-                media_files.append(file_path)
-    return media_files
+            visible_files.append(file_path)
+            result.total_files += 1
+
+            if is_photo(filename):
+                result.photos += 1
+            elif is_video(filename):
+                result.videos += 1
+            else:
+                result.other += 1
+
+    result.live_photo_pairs = count_live_photo_pairs(visible_files)
+    return result
 
 
-def find_suggested_phone_folders(root_folder):
-    root_folder = Path(root_folder)
-    found = []
-    if not root_folder.exists():
-        return found
-    try:
-        for current_root, dirs, files in os.walk(root_folder):
-            current_path = Path(current_root)
-            if current_path.name in COMMON_PHONE_FOLDERS:
-                found.append(current_path)
-            if len(current_path.parts) - len(root_folder.parts) >= 4:
-                dirs[:] = []
-    except Exception:
-        pass
+def import_phone_media(folder_path, cancel_event, progress_callback):
+    ensure_output_folder()
+    result = PhoneImportResult(ignored_folders={})
 
-    unique = []
-    seen = set()
-    for folder in found:
-        key = str(folder).lower()
-        if key not in seen:
-            unique.append(folder)
-            seen.add(key)
-    return unique
+    source_root = Path(folder_path)
+    import_folder_name = safe_folder_name(source_root.name)
+    import_output = get_phone_output_folder() / import_folder_name
+    import_output.mkdir(parents=True, exist_ok=True)
 
+    files_to_check = []
 
-def load_existing_hashes(library_folder, cancel_event, status_callback=None):
-    existing_hashes = {}
-    library_folder = Path(library_folder)
-    if not library_folder.exists():
-        return existing_hashes
+    for root, subfolders, files in os.walk(folder_path):
+        remove_ignored_subfolders(root, subfolders, result.ignored_folders)
 
-    existing_files = scan_media_files(library_folder, cancel_event)
-    total = len(existing_files)
-    for index, file_path in enumerate(existing_files, start=1):
-        if cancel_event.is_set():
-            break
-        try:
-            hash_value = file_hash(file_path, cancel_event)
-            if hash_value:
-                existing_hashes.setdefault(hash_value, []).append(str(file_path))
-        except Exception:
-            pass
-        if status_callback:
-            status_callback(index, total)
-    return existing_hashes
+        for filename in files:
+            files_to_check.append(Path(root) / filename)
 
-
-def write_phone_import_report(rows):
-    ensure_folder(PHONE_REPORTS_FOLDER)
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    report_path = PHONE_REPORTS_FOLDER / f"phone_import_report_{timestamp}.csv"
-    fieldnames = [
-        "Action", "Reason", "Source Path", "Destination Path", "File Name",
-        "Folder", "Media Type", "Extension", "Size Bytes", "Size Readable",
-        "SHA256 Hash", "Modified Time",
-    ]
-    with open(report_path, "w", newline="", encoding="utf-8") as csvfile:
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
-    return report_path
-
-
-def run_phone_import(source_folders, library_folder, copy_mode, cancel_event, progress_callback, status_callback):
-    rows = []
-    status_callback("Scanning selected phone folders...")
-    all_source_files = []
-    for folder in source_folders:
-        if cancel_event.is_set():
-            return rows, True, None
-        all_source_files.extend(scan_media_files(folder, cancel_event))
-
-    unique_files = []
-    seen_paths = set()
-    for file_path in all_source_files:
-        key = str(file_path).lower()
-        if key not in seen_paths:
-            unique_files.append(file_path)
-            seen_paths.add(key)
-
-    status_callback("Checking master library for existing copies...")
-    existing_hashes = load_existing_hashes(
-        library_folder,
-        cancel_event,
-        lambda current, total: status_callback(f"Checking master library... {current} of {total}"),
+    total_files = len(files_to_check)
+    live_photo_pair_dates = find_live_photo_pairs(files_to_check)
+    result.live_photo_pairs = len(
+        {live_photo_pair_key(file_path) for file_path in live_photo_pair_dates}
     )
 
-    seen_this_run = {}
-    total = len(unique_files)
-    for index, source_file in enumerate(unique_files, start=1):
+    for index, source_path in enumerate(files_to_check, start=1):
         if cancel_event.is_set():
+            result.cancelled = True
             break
 
-        stat = safe_stat(source_file)
-        size_bytes = stat.st_size if stat else 0
-        modified_time = datetime.fromtimestamp(stat.st_mtime).isoformat(sep=" ", timespec="seconds") if stat else ""
+        if not is_media(source_path.name):
+            result.skipped += 1
+            progress_callback(index, total_files, result)
+            continue
 
-        row = {
-            "Action": "", "Reason": "", "Source Path": str(source_file),
-            "Destination Path": "", "File Name": source_file.name,
-            "Folder": str(source_file.parent), "Media Type": media_type_for(source_file),
-            "Extension": source_file.suffix.lower(), "Size Bytes": size_bytes,
-            "Size Readable": format_bytes(size_bytes), "SHA256 Hash": "",
-            "Modified Time": modified_time,
-        }
+        pair_date = live_photo_pair_dates.get(source_path)
+        destination_folder = dated_destination_folder(
+            import_output,
+            source_path,
+            date_override=pair_date,
+        )
+        destination_folder.mkdir(parents=True, exist_ok=True)
 
-        try:
-            hash_value = file_hash(source_file, cancel_event)
-            row["SHA256 Hash"] = hash_value or ""
-            if cancel_event.is_set():
-                break
+        destination, renamed = unique_destination_path(destination_folder, source_path.name)
 
-            if hash_value in existing_hashes:
-                row["Action"] = "Skipped"
-                row["Reason"] = "Duplicate already exists in master library"
-                row["Destination Path"] = existing_hashes[hash_value][0]
-                rows.append(row)
-                progress_callback(index, total)
-                continue
+        if renamed:
+            result.renamed_duplicates += 1
 
-            if hash_value in seen_this_run:
-                row["Action"] = "Skipped"
-                row["Reason"] = "Duplicate found earlier in this phone import"
-                row["Destination Path"] = seen_this_run[hash_value]
-                rows.append(row)
-                progress_callback(index, total)
-                continue
+        shutil.copy2(source_path, destination)
+        result.imported += 1
+        progress_callback(index, total_files, result)
 
-            destination_folder = destination_folder_for(library_folder, source_file)
-            ensure_folder(destination_folder)
-            destination_path = unique_destination_path(destination_folder, source_file.name)
-
-            if copy_mode == "Copy files":
-                shutil.copy2(source_file, destination_path)
-                row["Action"] = "Copied"
-            else:
-                shutil.move(source_file, destination_path)
-                row["Action"] = "Moved"
-
-            row["Reason"] = "Imported from phone"
-            row["Destination Path"] = str(destination_path)
-            existing_hashes.setdefault(hash_value, []).append(str(destination_path))
-            seen_this_run[hash_value] = str(destination_path)
-        except Exception as error:
-            row["Action"] = "Error"
-            row["Reason"] = str(error)
-
-        rows.append(row)
-        progress_callback(index, total)
-
-    cancelled = cancel_event.is_set()
-    report_path = write_phone_import_report(rows) if rows else None
-    return rows, cancelled, report_path
+    return result
 
 
 def show_phone_import_screen(parent):
     for widget in parent.winfo_children():
         widget.destroy()
 
-    selected_root = {"path": None}
-    selected_library = {"path": None}
-    selected_folders = []
-    folder_checkboxes = []
+    selected_folder = {"path": None}
+    scan_result = {"value": None}
     cancel_event = threading.Event()
+    worker_thread = {"value": None}
 
-    title = ctk.CTkLabel(parent, text="Phones", font=("Segoe UI", 28, "bold"))
-    title.pack(pady=(20, 8))
+    title = ctk.CTkLabel(
+        parent,
+        text="Phone Import",
+        font=("Segoe UI", 28, "bold"),
+    )
+    title.pack(pady=(25, 10))
 
     instructions = ctk.CTkLabel(
         parent,
-        text="Import photos and videos from a connected phone or phone backup folder. Use Copy mode while testing.",
+        text=(
+            "Choose a phone backup folder, camera folder, or copied DCIM folder.\n"
+            "This uses your saved output and ignored-folder settings while keeping Live Photos together."
+        ),
         font=("Segoe UI", 16),
         justify="center",
-        wraplength=850,
+        wraplength=700,
     )
-    instructions.pack(pady=(0, 8))
+    instructions.pack(pady=(0, 10))
 
-    status_box = ctk.CTkLabel(
+    results = ctk.CTkLabel(
         parent,
-        text="Choose a phone folder, then choose your master library folder.",
+        text="No phone folder selected yet.",
         justify="left",
         font=("Segoe UI", 15),
-        wraplength=900,
+        wraplength=750,
     )
-    status_box.pack(pady=8)
+    results.pack(pady=15)
 
-    options_frame = ctk.CTkFrame(parent, fg_color="transparent")
-    options_frame.pack(pady=4)
-
-    copy_mode_var = ctk.StringVar(value="Copy files")
-    copy_mode_menu = ctk.CTkOptionMenu(options_frame, values=["Copy files", "Move files"], variable=copy_mode_var, width=190, height=38)
-    copy_mode_menu.grid(row=0, column=0, padx=8, pady=6)
-
-    progress_bar = ctk.CTkProgressBar(parent, width=650)
+    progress_bar = ctk.CTkProgressBar(parent, width=500)
     progress_bar.set(0)
-    progress_bar.pack(pady=(8, 8))
-
-    folder_frame_label = ctk.CTkLabel(parent, text="Suggested phone folders:", font=("Segoe UI", 16, "bold"))
-    folder_frame_label.pack(pady=(6, 2))
-
-    folder_scroll = ctk.CTkScrollableFrame(parent, width=850, height=155)
-    folder_scroll.pack(pady=(0, 8))
+    progress_bar.pack(pady=(5, 10))
 
     button_row = ctk.CTkFrame(parent, fg_color="transparent")
-    button_row.pack(pady=6)
+    button_row.pack(pady=10)
 
-    bottom_row = ctk.CTkFrame(parent, fg_color="transparent")
-    bottom_row.pack(pady=(6, 0))
+    def set_buttons(is_importing):
+        choose_button.configure(state="disabled" if is_importing else "normal")
+        import_button.configure(state="disabled" if is_importing else "normal")
+        open_button.configure(state="disabled" if is_importing else "normal")
+        cancel_button.configure(state="normal" if is_importing else "disabled")
 
-    def refresh_status(extra=None):
-        root = selected_root["path"] or "Not selected"
-        library = selected_library["path"] or "Not selected"
-        selected_count = sum(1 for item in selected_folders if item["enabled"].get())
-        text = (
-            f"Phone/source folder:\n{root}\n\n"
-            f"Master library folder:\n{library}\n\n"
-            f"Selected folders: {selected_count}\n"
-            f"Mode: {copy_mode_var.get()}"
-        )
-        if extra:
-            text = f"{extra}\n\n{text}"
-        status_box.configure(text=text)
-
-    def clear_folder_list():
-        selected_folders.clear()
-        folder_checkboxes.clear()
-        for widget in folder_scroll.winfo_children():
-            widget.destroy()
-
-    def add_folder_checkbox(folder_path, checked=True):
-        enabled = ctk.BooleanVar(value=checked)
-        selected_folders.append({"path": str(folder_path), "enabled": enabled})
-        checkbox = ctk.CTkCheckBox(
-            folder_scroll,
-            text=str(folder_path),
-            variable=enabled,
-            command=lambda: refresh_status(),
-            font=("Segoe UI", 13),
-        )
-        checkbox.pack(anchor="w", padx=8, pady=4)
-        folder_checkboxes.append(checkbox)
-
-    def set_buttons(is_running):
-        state = "disabled" if is_running else "normal"
-        choose_phone_button.configure(state=state)
-        choose_library_button.configure(state=state)
-        add_folder_button.configure(state=state)
-        import_button.configure(state=state)
-        copy_mode_menu.configure(state=state)
-        cancel_button.configure(state="normal" if is_running else "disabled")
-        reports_button.configure(state=state)
-        library_button.configure(state=state if selected_library["path"] else "disabled")
-        for checkbox in folder_checkboxes:
-            checkbox.configure(state=state)
+    def safe_configure(widget, **kwargs):
+        parent.after(0, lambda: widget.configure(**kwargs))
 
     def choose_phone_folder():
-        folder_path = filedialog.askdirectory(initialdir=LAST_PHONE_SOURCE["path"], title="Choose Phone, DCIM, or Phone Backup Folder")
+        folder_path = filedialog.askdirectory(
+            initialdir=LAST_PHONE_FOLDER["path"],
+            title="Choose Phone Folder",
+        )
+
         if not folder_path:
             return
-        LAST_PHONE_SOURCE["path"] = folder_path
-        selected_root["path"] = folder_path
+
+        LAST_PHONE_FOLDER["path"] = folder_path
+        selected_folder["path"] = folder_path
         progress_bar.set(0)
-        clear_folder_list()
-        suggested = find_suggested_phone_folders(folder_path)
-        if suggested:
-            for folder in suggested:
-                add_folder_checkbox(folder, checked=True)
-            refresh_status("Phone/source folder selected. Suggested folders were found.")
-        else:
-            add_folder_checkbox(folder_path, checked=True)
-            refresh_status("No common phone folders were found. The selected folder was added.")
 
-    def add_custom_folder():
-        folder_path = filedialog.askdirectory(initialdir=selected_root["path"] or LAST_PHONE_SOURCE["path"], title="Add Folder to Phone Import")
-        if not folder_path:
+        try:
+            found = scan_phone_folder(folder_path)
+            scan_result["value"] = found
+        except Exception as error:
+            selected_folder["path"] = None
+            scan_result["value"] = None
+            results.configure(text=f"Could not scan the phone folder.\n\nError: {error}")
             return
-        add_folder_checkbox(folder_path, checked=True)
-        refresh_status("Folder added.")
 
-    def choose_library():
-        folder_path = filedialog.askdirectory(initialdir=LAST_LIBRARY_FOLDER["path"], title="Choose Master Library Folder")
-        if not folder_path:
-            return
-        LAST_LIBRARY_FOLDER["path"] = folder_path
-        selected_library["path"] = folder_path
-        library_button.configure(state="normal")
-        progress_bar.set(0)
-        refresh_status("Master library folder selected.")
+        results.configure(
+            text=(
+                f"Folder: {Path(folder_path).name}\n"
+                f"Detected source: {found.device_type}\n\n"
+                f"Photos found: {found.photos}\n"
+                f"Videos found: {found.videos}\n"
+                f"Live/Motion Photo pairs: {found.live_photo_pairs}\n"
+                f"Other files: {found.other}\n\n"
+                f"Total files: {found.total_files}\n\n"
+                f"{format_ignored_folders(found.ignored_folders)}\n\n"
+                "Ready to import and organize photos and videos by date."
+            )
+        )
 
-    def update_progress(current, total):
+    def update_progress(current, total, import_result):
         percent = current / total if total else 0
+
         def apply_update():
             progress_bar.set(percent)
-            status_box.configure(text=f"Phone import running...\n\nFiles processed: {current} of {total}\n\nMaster library:\n{selected_library['path']}")
+            results.configure(
+                text=(
+                    "Importing phone photos...\n\n"
+                    f"Files checked: {current} of {total}\n"
+                    f"Media files imported: {import_result.imported}\n"
+                    f"Live/Motion Photo pairs: {import_result.live_photo_pairs}\n"
+                    f"Live/Motion Photo pairs: {import_result.live_photo_pairs}\n"
+                    f"Non-media files skipped: {import_result.skipped}\n"
+                    f"Duplicate names renamed: {import_result.renamed_duplicates}"
+                )
+            )
+
         parent.after(0, apply_update)
 
-    def update_status(message):
-        parent.after(0, lambda: status_box.configure(text=message))
-
-    def finish_import(rows, cancelled, report_path):
+    def finish_import(import_result):
         def apply_finish():
             set_buttons(False)
-            copied = sum(1 for row in rows if row["Action"] == "Copied")
-            moved = sum(1 for row in rows if row["Action"] == "Moved")
-            skipped = sum(1 for row in rows if row["Action"] == "Skipped")
-            errors = sum(1 for row in rows if row["Action"] == "Error")
-            total_size = sum(int(row["Size Bytes"]) for row in rows if row["Action"] in {"Copied", "Moved"} and str(row["Size Bytes"]).isdigit())
-            status = "Import cancelled." if cancelled else "✔ Phone Import Complete"
-            progress_bar.set(1 if rows and not cancelled else progress_bar.get())
-            status_box.configure(text=(
-                f"{status}\n\n"
-                f"Files reviewed: {len(rows)}\n"
-                f"Copied: {copied}\n"
-                f"Moved: {moved}\n"
-                f"Duplicates skipped: {skipped}\n"
-                f"Errors: {errors}\n"
-                f"Imported size: {format_bytes(total_size)}\n\n"
-                f"Report:\n{report_path if report_path else 'No report created'}"
-            ))
+
+            if import_result.cancelled:
+                results.configure(
+                    text=(
+                        "Phone import cancelled.\n\n"
+                        f"Media files imported before cancel: {import_result.imported}\n"
+                        f"Live/Motion Photo pairs: {import_result.live_photo_pairs}\n"
+                        f"Non-media files skipped: {import_result.skipped}\n"
+                        f"Duplicate names renamed: {import_result.renamed_duplicates}\n\n"
+                        f"{format_ignored_folders(import_result.ignored_folders)}\n\n"
+                        f"Output folder:\n{get_phone_output_folder()}"
+                    )
+                )
+                return
+
+            progress_bar.set(1)
+            results.configure(
+                text=(
+                    "✔ Phone Import Complete\n\n"
+                    f"Media files imported: {import_result.imported}\n"
+                    f"Non-media files skipped: {import_result.skipped}\n"
+                    f"Duplicate names renamed: {import_result.renamed_duplicates}\n\n"
+                    f"{format_ignored_folders(import_result.ignored_folders)}\n\n"
+                    f"Output folder:\n{get_phone_output_folder()}\n\n"
+                    "Files were organized into year and month folders.\n"
+                    "Use the Open Phone Output button when you want to view them."
+                )
+            )
+
         parent.after(0, apply_finish)
 
-    def start_import():
-        library_folder = selected_library["path"]
-        folders_to_import = [item["path"] for item in selected_folders if item["enabled"].get()]
-        if not folders_to_import:
-            messagebox.showwarning("No folders selected", "Choose at least one phone folder to import.")
+    def import_phone_photos():
+        folder_path = selected_folder["path"]
+
+        if not folder_path:
+            results.configure(text="Please choose a phone folder first.")
             return
-        if not library_folder:
-            messagebox.showwarning("Library folder needed", "Choose your master library folder first.")
+
+        if scan_result["value"] and scan_result["value"].media == 0:
+            results.configure(text="No photos or videos were found in this phone folder.")
             return
-        if copy_mode_var.get() == "Move files":
-            confirm = messagebox.askyesno(
-                "Move files?",
-                "Move mode removes files from the phone/source folder after importing.\n\nUse Copy mode if you are not completely sure.\n\nContinue with Move mode?",
-            )
-            if not confirm:
-                return
+
         cancel_event.clear()
         progress_bar.set(0)
         set_buttons(True)
-        status_box.configure(text="Starting phone import...")
+        results.configure(text="Starting phone import...")
 
         def worker():
             try:
-                rows, cancelled, report_path = run_phone_import(
-                    source_folders=folders_to_import,
-                    library_folder=library_folder,
-                    copy_mode=copy_mode_var.get(),
-                    cancel_event=cancel_event,
-                    progress_callback=update_progress,
-                    status_callback=update_status,
-                )
-                finish_import(rows, cancelled, report_path)
+                import_result = import_phone_media(folder_path, cancel_event, update_progress)
             except Exception as error:
-                parent.after(0, lambda: status_box.configure(text=f"Phone import failed.\n\nError: {error}"))
+                parent.after(
+                    0,
+                    lambda: results.configure(text=f"Phone import failed.\n\nError: {error}")
+                )
                 parent.after(0, lambda: set_buttons(False))
-        threading.Thread(target=worker, daemon=True).start()
+                return
+
+            finish_import(import_result)
+
+        worker_thread["value"] = threading.Thread(target=worker, daemon=True)
+        worker_thread["value"].start()
 
     def cancel_import():
         cancel_event.set()
-        cancel_button.configure(state="disabled")
-        status_box.configure(text="Cancelling phone import...")
+        safe_configure(cancel_button, state="disabled")
+        safe_configure(results, text="Cancelling after the current file finishes...")
 
-    choose_phone_button = ctk.CTkButton(button_row, text="Choose Phone Folder", command=choose_phone_folder, width=190, height=42)
-    choose_phone_button.grid(row=0, column=0, padx=8, pady=8)
+    choose_button = ctk.CTkButton(
+        button_row,
+        text="Choose Phone Folder",
+        command=choose_phone_folder,
+        width=210,
+        height=42,
+    )
+    choose_button.grid(row=0, column=0, padx=8, pady=8)
 
-    add_folder_button = ctk.CTkButton(button_row, text="Add Folder", command=add_custom_folder, width=160, height=42)
-    add_folder_button.grid(row=0, column=1, padx=8, pady=8)
+    import_button = ctk.CTkButton(
+        button_row,
+        text="Import Photos/Videos",
+        command=import_phone_photos,
+        width=210,
+        height=42,
+    )
+    import_button.grid(row=0, column=1, padx=8, pady=8)
 
-    choose_library_button = ctk.CTkButton(button_row, text="Choose Library", command=choose_library, width=170, height=42)
-    choose_library_button.grid(row=0, column=2, padx=8, pady=8)
+    cancel_button = ctk.CTkButton(
+        button_row,
+        text="Cancel",
+        command=cancel_import,
+        width=210,
+        height=42,
+        state="disabled",
+    )
+    cancel_button.grid(row=0, column=2, padx=8, pady=8)
 
-    import_button = ctk.CTkButton(button_row, text="Start Import", command=start_import, width=160, height=42)
-    import_button.grid(row=0, column=3, padx=8, pady=8)
-
-    cancel_button = ctk.CTkButton(button_row, text="Cancel", command=cancel_import, width=140, height=42, state="disabled")
-    cancel_button.grid(row=0, column=4, padx=8, pady=8)
-
-    reports_button = ctk.CTkButton(bottom_row, text="Open Phone Reports", command=lambda: open_folder(PHONE_REPORTS_FOLDER), width=220, height=42)
-    reports_button.grid(row=0, column=0, padx=8, pady=8)
-
-    library_button = ctk.CTkButton(bottom_row, text="Open Master Library", command=lambda: open_folder(selected_library["path"]), width=220, height=42, state="disabled")
-    library_button.grid(row=0, column=1, padx=8, pady=8)
-
-    refresh_status()
+    open_button = ctk.CTkButton(
+        parent,
+        text="Open Phone Output",
+        command=open_output_folder,
+        width=240,
+        height=42,
+    )
+    open_button.pack(pady=(10, 0))

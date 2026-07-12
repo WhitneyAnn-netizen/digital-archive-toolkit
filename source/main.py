@@ -6,6 +6,7 @@ from modules.phone_import import show_phone_import_screen
 from modules.external_drive_import import show_external_drive_screen
 from modules.duplicate_finder import show_duplicate_finder_screen
 from modules.metadata_import import show_metadata_import_screen
+from modules.settings import show_settings_screen
 
 APP_TITLE = "Digital Archive Toolkit"
 APP_VERSION = "Version 2.3"
@@ -37,7 +38,7 @@ class DigitalArchiveToolkit(ctk.CTk):
             ("💾 External Drives", lambda: show_external_drive_screen(self.main), True),
             ("🧹 Duplicates", lambda: show_duplicate_finder_screen(self.main), True),
             ("🏷️ Metadata", lambda: show_metadata_import_screen(self.main), True),
-            ("⚙️ Settings", None, False),
+            ("⚙️ Settings", lambda: show_settings_screen(self.main), True),
         ]
 
         self.build_sidebar()

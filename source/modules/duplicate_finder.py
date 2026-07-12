@@ -10,6 +10,8 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
+from modules.settings import get_setting
+
 PHOTO_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp"
 }
@@ -17,9 +19,34 @@ VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".wmv", ".3gp"
 }
 
-OUTPUT_FOLDER = Path(r"C:\Archive\Projects\Digital Archive Toolkit\output")
-DUPLICATE_OUTPUT = OUTPUT_FOLDER / "Duplicate Reports"
+DEFAULT_OUTPUT_FOLDER = Path(
+    r"C:\Archive\Projects\Digital Archive Toolkit\output"
+)
 LAST_DUPLICATE_FOLDER = {"path": str(Path.home())}
+
+
+def get_output_folder():
+    configured = get_setting("output_folder", str(DEFAULT_OUTPUT_FOLDER))
+    configured_path = Path(str(configured)).expanduser()
+
+    try:
+        return configured_path.resolve()
+    except OSError:
+        return configured_path
+
+
+def get_duplicate_output_folder():
+    return get_output_folder() / "Duplicate Reports"
+
+
+def get_ignored_folder_names():
+    configured = get_setting("ignored_folders", [])
+
+    return {
+        str(name).strip().lower()
+        for name in configured
+        if str(name).strip()
+    }
 
 
 @dataclass
@@ -34,12 +61,12 @@ class DuplicateScanResult:
 
 
 def ensure_output_folder():
-    DUPLICATE_OUTPUT.mkdir(parents=True, exist_ok=True)
+    get_duplicate_output_folder().mkdir(parents=True, exist_ok=True)
 
 
 def open_output_folder():
     ensure_output_folder()
-    subprocess.Popen(["explorer", str(DUPLICATE_OUTPUT)])
+    os.startfile(str(get_duplicate_output_folder()))
 
 
 def is_media(path):
@@ -75,9 +102,17 @@ def format_bytes(size):
 def collect_media_files(folder_path, cancel_event):
     media_files = []
 
+    ignored_folders = get_ignored_folder_names()
+
     for root, dirs, files in os.walk(folder_path):
         if cancel_event.is_set():
             break
+
+        dirs[:] = [
+            folder_name
+            for folder_name in dirs
+            if folder_name.lower() not in ignored_folders
+        ]
 
         for filename in files:
             path = Path(root) / filename
@@ -89,7 +124,7 @@ def collect_media_files(folder_path, cancel_event):
 
 def write_duplicate_report(duplicate_sets):
     ensure_output_folder()
-    report_path = DUPLICATE_OUTPUT / "duplicate_report.csv"
+    report_path = get_duplicate_output_folder() / "duplicate_report.csv"
 
     with open(report_path, "w", newline="", encoding="utf-8") as csvfile:
         writer = csv.writer(csvfile)
@@ -214,7 +249,7 @@ def show_duplicate_finder_screen(parent):
         parent,
         text=(
             "Choose a folder to scan for duplicate photos and videos.\n"
-            "This version is read-only. It creates a CSV report and does not delete anything."
+            "This is read-only, uses your saved output folder, and skips folders listed in Settings."
         ),
         font=("Segoe UI", 16),
         justify="center",
@@ -224,7 +259,10 @@ def show_duplicate_finder_screen(parent):
 
     results = ctk.CTkLabel(
         parent,
-        text="No folder selected yet.",
+        text=(
+            "No folder selected yet.\n\n"
+            f"Duplicate reports folder:\n{get_duplicate_output_folder()}"
+        ),
         justify="left",
         font=("Segoe UI", 15),
         wraplength=750,
@@ -260,6 +298,7 @@ def show_duplicate_finder_screen(parent):
         results.configure(
             text=(
                 f"Folder selected:\n{folder_path}\n\n"
+                f"Duplicate reports folder:\n{get_duplicate_output_folder()}\n\n"
                 "Ready to scan for duplicate photos and videos."
             )
         )

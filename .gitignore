@@ -1,33 +1,15 @@
 # Python
 __pycache__/
-*.py[cod]
-*.pyo
-
-# Virtual environments
-.venv/
-venv/
-env/
+*.pyc
 
 # VS Code
-.vscode/settings.json
-
-# Build artifacts
-build/
-dist/
+.vscode/
 
 # Logs
 logs/
 
-# Program output
+# Generated output
 output/
 
-# Temporary files
-*.tmp
-*.temp
-
-# Windows
-Thumbs.db
-Desktop.ini
-
-# macOS
-.DS_Store
+# Configuration
+config.json

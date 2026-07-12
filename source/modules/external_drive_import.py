@@ -2,11 +2,20 @@ import os
 import shutil
 import subprocess
 import threading
+from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
+
+from modules.settings import get_setting
+
+try:
+    from PIL import Image, UnidentifiedImageError
+except ImportError:
+    Image = None
+    UnidentifiedImageError = OSError
 
 PHOTO_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp"
@@ -19,6 +28,64 @@ OUTPUT_FOLDER = Path(r"C:\Archive\Projects\Digital Archive Toolkit\output")
 EXTERNAL_DRIVE_OUTPUT = OUTPUT_FOLDER / "External Drives"
 LAST_EXTERNAL_FOLDER = {"path": str(Path.home())}
 
+DEFAULT_IGNORED_FOLDER_NAMES = {
+    "$recycle.bin",
+    "system volume information",
+    ".trash",
+    ".trashes",
+    ".spotlight-v100",
+    ".fseventsd",
+    "__macosx",
+    "lost.dir",
+    "recycler",
+    "recycled",
+    "cache",
+    ".cache",
+    "tmp",
+    "temp",
+    "thumbnails",
+    ".thumbnails",
+    "__pycache__",
+}
+
+
+def get_ignored_folder_names():
+    configured = get_setting("ignored_folders", [])
+
+    names = {
+        str(name).strip().lower()
+        for name in configured
+        if str(name).strip()
+    }
+
+    return DEFAULT_IGNORED_FOLDER_NAMES.union(names)
+
+
+IMPORT_MODE_PRESERVE = "Preserve original folders"
+IMPORT_MODE_DATE = "Organize by date"
+IMPORT_MODE_FLAT = "Flatten into one folder"
+
+IMPORT_MODES = [
+    IMPORT_MODE_PRESERVE,
+    IMPORT_MODE_DATE,
+    IMPORT_MODE_FLAT,
+]
+
+MONTH_NAMES = {
+    1: "01 January",
+    2: "02 February",
+    3: "03 March",
+    4: "04 April",
+    5: "05 May",
+    6: "06 June",
+    7: "07 July",
+    8: "08 August",
+    9: "09 September",
+    10: "10 October",
+    11: "11 November",
+    12: "12 December",
+}
+
 
 @dataclass
 class ExternalDriveScanResult:
@@ -27,6 +94,7 @@ class ExternalDriveScanResult:
     videos: int = 0
     other: int = 0
     folders: int = 0
+    ignored_folders: dict = None
 
     @property
     def media(self):
@@ -39,6 +107,7 @@ class ExternalDriveImportResult:
     skipped: int = 0
     renamed_duplicates: int = 0
     cancelled: bool = False
+    ignored_folders: dict = None
 
 
 def ensure_output_folder():
@@ -84,11 +153,56 @@ def unique_destination_path(folder, filename):
         counter += 1
 
 
+
+def should_ignore_folder(folder_path):
+    folder = Path(folder_path)
+    name = folder.name.lower()
+
+    if name in get_ignored_folder_names():
+        return True
+
+    if name.startswith("~") or name.startswith("."):
+        return True
+
+    return False
+
+
+def filter_ignored_subfolders(current_root, subfolders, ignored_folders=None):
+    kept = []
+
+    for folder_name in subfolders:
+        candidate = Path(current_root) / folder_name
+
+        if should_ignore_folder(candidate):
+            if ignored_folders is not None:
+                label = candidate.name
+                ignored_folders[label] = ignored_folders.get(label, 0) + 1
+            continue
+
+        kept.append(folder_name)
+
+    subfolders[:] = kept
+
+
+def format_ignored_folders(ignored_folders):
+    if not ignored_folders:
+        return "Ignored folders: none found"
+
+    lines = ["Ignored folders:"]
+    for folder_name, count in sorted(
+        ignored_folders.items(),
+        key=lambda item: item[0].lower(),
+    ):
+        lines.append(f"• {folder_name} ({count})")
+
+    return "\n".join(lines)
+
 def scan_external_drive_folder(folder_path):
-    result = ExternalDriveScanResult()
+    result = ExternalDriveScanResult(ignored_folders={})
     folder_path = Path(folder_path)
 
     for root, dirs, files in os.walk(folder_path):
+        filter_ignored_subfolders(root, dirs, result.ignored_folders)
         result.folders += len(dirs)
 
         for filename in files:
@@ -105,6 +219,79 @@ def scan_external_drive_folder(folder_path):
     return result
 
 
+
+def read_photo_capture_date(file_path):
+    if Image is None:
+        return None
+
+    try:
+        with Image.open(file_path) as image:
+            exif = image.getexif()
+            if not exif:
+                return None
+
+            for tag_id in (36867, 36868, 306):
+                raw_value = exif.get(tag_id)
+                if not raw_value:
+                    continue
+
+                value = str(raw_value).strip()
+
+                for date_format in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+                    try:
+                        return datetime.strptime(value, date_format)
+                    except ValueError:
+                        continue
+    except (OSError, UnidentifiedImageError, ValueError, TypeError):
+        return None
+
+    return None
+
+
+def read_media_date(file_path):
+    if is_photo(file_path):
+        capture_date = read_photo_capture_date(file_path)
+        if capture_date is not None:
+            return capture_date
+
+    try:
+        timestamp = Path(file_path).stat().st_mtime
+        if timestamp <= 0:
+            return None
+        return datetime.fromtimestamp(timestamp)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def date_output_folder(source_root, file_path):
+    drive_folder_name = safe_folder_name(Path(source_root).name)
+    base_folder = EXTERNAL_DRIVE_OUTPUT / drive_folder_name
+    media_date = read_media_date(file_path)
+
+    if media_date is None:
+        return base_folder / "Unknown Date"
+
+    return (
+        base_folder
+        / str(media_date.year)
+        / MONTH_NAMES[media_date.month]
+    )
+
+
+def flat_output_folder(source_root):
+    drive_folder_name = safe_folder_name(Path(source_root).name)
+    return EXTERNAL_DRIVE_OUTPUT / drive_folder_name / "All Media"
+
+
+def output_folder_for_mode(source_root, file_path, import_mode):
+    if import_mode == IMPORT_MODE_DATE:
+        return date_output_folder(source_root, file_path)
+
+    if import_mode == IMPORT_MODE_FLAT:
+        return flat_output_folder(source_root)
+
+    return relative_output_folder(source_root, file_path)
+
 def relative_output_folder(source_root, file_path):
     source_root = Path(source_root)
     file_path = Path(file_path)
@@ -118,13 +305,15 @@ def relative_output_folder(source_root, file_path):
     return EXTERNAL_DRIVE_OUTPUT / drive_folder_name / relative_parent
 
 
-def import_external_drive_media(source_folder, cancel_event, progress_callback):
+def import_external_drive_media(source_folder, import_mode, cancel_event, progress_callback):
     ensure_output_folder()
-    result = ExternalDriveImportResult()
+    result = ExternalDriveImportResult(ignored_folders={})
     source_folder = Path(source_folder)
 
     all_files = []
     for root, dirs, files in os.walk(source_folder):
+        filter_ignored_subfolders(root, dirs, result.ignored_folders)
+
         for filename in files:
             all_files.append(Path(root) / filename)
 
@@ -140,7 +329,11 @@ def import_external_drive_media(source_folder, cancel_event, progress_callback):
             progress_callback(index, total_files, result)
             continue
 
-        folder = relative_output_folder(source_folder, file_path)
+        folder = output_folder_for_mode(
+            source_folder,
+            file_path,
+            import_mode,
+        )
         folder.mkdir(parents=True, exist_ok=True)
 
         destination, renamed = unique_destination_path(folder, file_path.name)
@@ -160,6 +353,15 @@ def show_external_drive_screen(parent):
         widget.destroy()
 
     selected_folder = {"path": None}
+    saved_import_mode = get_setting(
+        "default_import_mode",
+        IMPORT_MODE_PRESERVE,
+    )
+
+    if saved_import_mode not in IMPORT_MODES:
+        saved_import_mode = IMPORT_MODE_PRESERVE
+
+    selected_import_mode = {"value": saved_import_mode}
     scan_result = {"value": None}
     cancel_event = threading.Event()
     worker_thread = {"value": None}
@@ -175,7 +377,7 @@ def show_external_drive_screen(parent):
         parent,
         text=(
             "Choose a folder from an external drive.\n"
-            "This scans and imports photos and videos while preserving folders."
+            "The saved Settings defaults are loaded automatically and can still be changed for this import."
         ),
         font=("Segoe UI", 16),
         justify="center",
@@ -192,6 +394,21 @@ def show_external_drive_screen(parent):
     )
     results.pack(pady=15)
 
+    mode_label = ctk.CTkLabel(
+        parent,
+        text="Import organization:",
+        font=("Segoe UI", 15, "bold"),
+    )
+    mode_label.pack(pady=(2, 4))
+
+    mode_menu = ctk.CTkOptionMenu(
+        parent,
+        values=IMPORT_MODES,
+        width=260,
+    )
+    mode_menu.set(selected_import_mode["value"])
+    mode_menu.pack(pady=(0, 10))
+
     progress_bar = ctk.CTkProgressBar(parent, width=500)
     progress_bar.set(0)
     progress_bar.pack(pady=(5, 10))
@@ -203,6 +420,7 @@ def show_external_drive_screen(parent):
         choose_button.configure(state="disabled" if is_importing else "normal")
         import_button.configure(state="disabled" if is_importing else "normal")
         open_button.configure(state="disabled" if is_importing else "normal")
+        mode_menu.configure(state="disabled" if is_importing else "normal")
         cancel_button.configure(state="normal" if is_importing else "disabled")
 
     def safe_configure(widget, **kwargs):
@@ -238,6 +456,8 @@ def show_external_drive_screen(parent):
                 f"Other files: {found.other}\n"
                 f"Subfolders found: {found.folders}\n"
                 f"Total files: {found.total_files}\n\n"
+                f"{format_ignored_folders(found.ignored_folders)}\n\n"
+                f"Import mode: {mode_menu.get()}\n\n"
                 "Ready to import photos and videos."
             )
         )
@@ -270,6 +490,8 @@ def show_external_drive_screen(parent):
                         f"Media files imported before cancel: {import_result.imported}\n"
                         f"Non-media files skipped: {import_result.skipped}\n"
                         f"Duplicate names renamed: {import_result.renamed_duplicates}\n\n"
+                        f"{format_ignored_folders(import_result.ignored_folders)}\n\n"
+                        f"Import mode: {selected_import_mode['value']}\n\n"
                         f"Output folder:\n{EXTERNAL_DRIVE_OUTPUT}"
                     )
                 )
@@ -282,6 +504,8 @@ def show_external_drive_screen(parent):
                     f"Media files imported: {import_result.imported}\n"
                     f"Non-media files skipped: {import_result.skipped}\n"
                     f"Duplicate names renamed: {import_result.renamed_duplicates}\n\n"
+                    f"{format_ignored_folders(import_result.ignored_folders)}\n\n"
+                    f"Import mode: {selected_import_mode['value']}\n\n"
                     f"Output folder:\n{EXTERNAL_DRIVE_OUTPUT}\n\n"
                     "Use the Open External Drive Output button when you want to view the files."
                 )
@@ -307,7 +531,15 @@ def show_external_drive_screen(parent):
 
         def worker():
             try:
-                import_result = import_external_drive_media(folder_path, cancel_event, update_progress)
+                import_mode = mode_menu.get()
+                selected_import_mode["value"] = import_mode
+
+                import_result = import_external_drive_media(
+                    folder_path,
+                    import_mode,
+                    cancel_event,
+                    update_progress,
+                )
             except Exception as error:
                 parent.after(0, lambda: results.configure(text=f"External drive import failed.\n\nError: {error}"))
                 parent.after(0, lambda: set_buttons(False))

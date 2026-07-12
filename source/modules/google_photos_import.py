@@ -1,13 +1,17 @@
+import json
 import os
 import shutil
 import subprocess
 import threading
+from datetime import datetime
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
+
+from modules.settings import get_setting
 
 PHOTO_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp"
@@ -17,10 +21,25 @@ VIDEO_EXTENSIONS = {
 }
 SIDECAR_EXTENSIONS = {".json"}
 
-OUTPUT_FOLDER = Path(r"C:\Archive\Projects\Digital Archive Toolkit\output")
-GOOGLE_PHOTOS_OUTPUT = OUTPUT_FOLDER / "Google Photos"
+DEFAULT_OUTPUT_FOLDER = Path(
+    r"C:\Archive\Projects\Digital Archive Toolkit\output"
+)
 UNSORTED_ALBUM_NAME = "Unsorted"
 LAST_TAKEOUT_FOLDER = {"path": str(Path.home() / "Downloads")}
+
+
+def get_output_folder():
+    configured = get_setting("output_folder", str(DEFAULT_OUTPUT_FOLDER))
+    configured_path = Path(str(configured)).expanduser()
+
+    try:
+        return configured_path.resolve()
+    except OSError:
+        return configured_path
+
+
+def get_google_photos_output_folder():
+    return get_output_folder() / "Google Photos"
 
 
 @dataclass
@@ -42,16 +61,19 @@ class GoogleExtractionResult:
     extracted: int = 0
     skipped: int = 0
     renamed_duplicates: int = 0
+    restored_dates: int = 0
+    sidecars_matched: int = 0
     cancelled: bool = False
 
 
 def ensure_output_folder():
-    GOOGLE_PHOTOS_OUTPUT.mkdir(parents=True, exist_ok=True)
+    get_google_photos_output_folder().mkdir(parents=True, exist_ok=True)
 
 
 def open_output_folder():
-    ensure_output_folder()
-    subprocess.Popen(["explorer", str(GOOGLE_PHOTOS_OUTPUT)])
+    output_path = get_google_photos_output_folder()
+    output_path.mkdir(parents=True, exist_ok=True)
+    os.startfile(str(output_path))
 
 
 def is_photo(filename):
@@ -94,7 +116,7 @@ def output_folder_for_zip_item(item):
     if not album_name:
         album_name = UNSORTED_ALBUM_NAME
 
-    return GOOGLE_PHOTOS_OUTPUT / safe_folder_name(album_name)
+    return get_google_photos_output_folder() / safe_folder_name(album_name)
 
 
 def unique_destination_path(folder, filename):
@@ -113,6 +135,108 @@ def unique_destination_path(folder, filename):
             return new_destination, True
         counter += 1
 
+
+
+def sidecar_candidates_for_media(item):
+    path = Path(item)
+    parent = path.parent
+    filename = path.name
+
+    return [
+        str(parent / f"{filename}.json"),
+        str(parent / f"{path.stem}.json"),
+    ]
+
+
+def read_json_sidecar(archive, sidecar_item):
+    try:
+        with archive.open(sidecar_item) as sidecar_file:
+            return json.load(sidecar_file)
+    except (KeyError, json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return None
+
+
+def build_sidecar_index(archive):
+    index = {}
+    archive_names = set(archive.namelist())
+
+    for item in archive_names:
+        if item.endswith("/") or not is_sidecar(item):
+            continue
+
+        data = read_json_sidecar(archive, item)
+        if not isinstance(data, dict):
+            continue
+
+        title = str(data.get("title", "")).strip()
+        parent = str(Path(item).parent)
+
+        if title:
+            index[(parent.lower(), title.lower())] = (item, data)
+
+        sidecar_name = Path(item).name
+        if sidecar_name.lower().endswith(".json"):
+            media_name = sidecar_name[:-5]
+            index[(parent.lower(), media_name.lower())] = (item, data)
+
+    return index
+
+
+def find_sidecar_for_media(archive, sidecar_index, item):
+    archive_names = set(archive.namelist())
+
+    for candidate in sidecar_candidates_for_media(item):
+        if candidate in archive_names:
+            data = read_json_sidecar(archive, candidate)
+            if isinstance(data, dict):
+                return candidate, data
+
+    parent = str(Path(item).parent).lower()
+    filename = Path(item).name.lower()
+    return sidecar_index.get((parent, filename), (None, None))
+
+
+def timestamp_from_sidecar(data):
+    if not isinstance(data, dict):
+        return None
+
+    for section_name in ("photoTakenTime", "creationTime"):
+        section = data.get(section_name)
+
+        if isinstance(section, dict):
+            timestamp = section.get("timestamp")
+
+            if timestamp not in (None, ""):
+                try:
+                    return int(timestamp)
+                except (TypeError, ValueError):
+                    pass
+
+            formatted = section.get("formatted")
+            if formatted:
+                for date_format in (
+                    "%b %d, %Y, %I:%M:%S %p %Z",
+                    "%b %d, %Y, %I:%M:%S %p",
+                ):
+                    try:
+                        return int(datetime.strptime(formatted, date_format).timestamp())
+                    except ValueError:
+                        continue
+
+    return None
+
+
+def apply_sidecar_timestamp(file_path, sidecar_data):
+    timestamp = timestamp_from_sidecar(sidecar_data)
+
+    if timestamp is None:
+        return False
+
+    try:
+        os.utime(file_path, (timestamp, timestamp))
+        return True
+    except (OSError, OverflowError, ValueError):
+        return False
 
 def scan_google_takeout_zip(zip_path):
     result = GoogleTakeoutScanResult()
@@ -148,6 +272,7 @@ def extract_google_takeout_media(zip_path, cancel_event, progress_callback):
 
     with zipfile.ZipFile(zip_path, "r") as archive:
         files = [item for item in archive.namelist() if not item.endswith("/")]
+        sidecar_index = build_sidecar_index(archive)
         total_files = len(files)
 
         for index, item in enumerate(files, start=1):
@@ -172,6 +297,18 @@ def extract_google_takeout_media(zip_path, cancel_event, progress_callback):
 
             with archive.open(item) as source, open(destination, "wb") as target:
                 shutil.copyfileobj(source, target)
+
+            _, sidecar_data = find_sidecar_for_media(
+                archive,
+                sidecar_index,
+                item,
+            )
+
+            if sidecar_data is not None:
+                result.sidecars_matched += 1
+
+                if apply_sidecar_timestamp(destination, sidecar_data):
+                    result.restored_dates += 1
 
             result.extracted += 1
             progress_callback(index, total_files, result)
@@ -199,7 +336,7 @@ def show_google_photos_screen(parent):
         parent,
         text=(
             "Choose a Google Takeout ZIP from Google Photos.\n"
-            "This imports photos and videos while preserving album folders."
+            "This uses your saved output folder, preserves albums, and restores dates from Google JSON sidecars."
         ),
         font=("Segoe UI", 16),
         justify="center",
@@ -209,7 +346,10 @@ def show_google_photos_screen(parent):
 
     results = ctk.CTkLabel(
         parent,
-        text="No Google Takeout ZIP selected yet.",
+        text=(
+            "No Google Takeout ZIP selected yet.\n\n"
+            f"Current output folder:\n{get_google_photos_output_folder()}"
+        ),
         justify="left",
         font=("Segoe UI", 15),
         wraplength=750,
@@ -283,6 +423,8 @@ def show_google_photos_screen(parent):
                     "Importing Google Photos...\n\n"
                     f"Files checked: {current} of {total}\n"
                     f"Media files imported: {extraction_result.extracted}\n"
+                    f"JSON sidecars matched: {extraction_result.sidecars_matched}\n"
+                    f"Dates restored: {extraction_result.restored_dates}\n"
                     f"Non-media files skipped: {extraction_result.skipped}\n"
                     f"Duplicate names renamed: {extraction_result.renamed_duplicates}"
                 )
@@ -299,9 +441,11 @@ def show_google_photos_screen(parent):
                     text=(
                         "Google Photos import cancelled.\n\n"
                         f"Media files imported before cancel: {extraction_result.extracted}\n"
+                        f"JSON sidecars matched: {extraction_result.sidecars_matched}\n"
+                        f"Dates restored: {extraction_result.restored_dates}\n"
                         f"Non-media files skipped: {extraction_result.skipped}\n"
                         f"Duplicate names renamed: {extraction_result.renamed_duplicates}\n\n"
-                        f"Output folder:\n{GOOGLE_PHOTOS_OUTPUT}"
+                        f"Output folder:\n{get_google_photos_output_folder()}"
                     )
                 )
                 return
@@ -311,9 +455,11 @@ def show_google_photos_screen(parent):
                 text=(
                     "✔ Google Photos Import Complete\n\n"
                     f"Media files imported: {extraction_result.extracted}\n"
+                    f"JSON sidecars matched: {extraction_result.sidecars_matched}\n"
+                    f"Dates restored: {extraction_result.restored_dates}\n"
                     f"Non-media files skipped: {extraction_result.skipped}\n"
                     f"Duplicate names renamed: {extraction_result.renamed_duplicates}\n\n"
-                    f"Output folder:\n{GOOGLE_PHOTOS_OUTPUT}\n\n"
+                    f"Output folder:\n{get_google_photos_output_folder()}\n\n"
                     "Use the Open Google Photos Output button when you want to view the files."
                 )
             )

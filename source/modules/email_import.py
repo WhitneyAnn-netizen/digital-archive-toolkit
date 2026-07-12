@@ -1,6 +1,5 @@
 import os
 import shutil
-import subprocess
 import threading
 import zipfile
 from dataclasses import dataclass
@@ -9,19 +8,19 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
-from core.media_engine import (
-    PHOTO_EXTENSIONS,
-    VIDEO_EXTENSIONS,
-    ensure_folder,
-    format_file_size,
-    is_photo,
-    is_video,
-    unique_destination_path,
-)
+from modules.settings import get_setting
 
-OUTPUT_FOLDER = Path(r"C:\Archive\Projects\Digital Archive Toolkit\output")
-PHOTO_OUTPUT = OUTPUT_FOLDER / "Photos"
-VIDEO_OUTPUT = OUTPUT_FOLDER / "Videos"
+
+PHOTO_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp"
+}
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".wmv", ".3gp"
+}
+
+DEFAULT_OUTPUT_FOLDER = Path(
+    r"C:\Archive\Projects\Digital Archive Toolkit\output"
+)
 LAST_ZIP_FOLDER = {"path": str(Path.home() / "Downloads")}
 
 
@@ -31,7 +30,6 @@ class ZipScanResult:
     photos: int = 0
     videos: int = 0
     other: int = 0
-    media_size_bytes: int = 0
 
     @property
     def media(self):
@@ -46,14 +44,32 @@ class ExtractionResult:
     cancelled: bool = False
 
 
+def get_output_folder():
+    configured = get_setting("output_folder", str(DEFAULT_OUTPUT_FOLDER))
+    configured_path = Path(str(configured)).expanduser()
+
+    try:
+        return configured_path.resolve()
+    except OSError:
+        return configured_path
+
+
+def get_photo_output_folder():
+    return get_output_folder() / "Photos"
+
+
+def get_video_output_folder():
+    return get_output_folder() / "Videos"
+
+
 def ensure_output_folders():
-    ensure_folder(PHOTO_OUTPUT)
-    ensure_folder(VIDEO_OUTPUT)
+    get_photo_output_folder().mkdir(parents=True, exist_ok=True)
+    get_video_output_folder().mkdir(parents=True, exist_ok=True)
 
 
 def open_output_folder():
     ensure_output_folders()
-    subprocess.Popen(["explorer", str(OUTPUT_FOLDER)])
+    os.startfile(str(get_output_folder()))
 
 
 def is_photo(filename):
@@ -66,9 +82,11 @@ def is_video(filename):
 
 def destination_folder_for(filename):
     if is_photo(filename):
-        return PHOTO_OUTPUT
+        return get_photo_output_folder()
+
     if is_video(filename):
-        return VIDEO_OUTPUT
+        return get_video_output_folder()
+
     return None
 
 
@@ -84,8 +102,10 @@ def unique_destination_path(folder, filename):
 
     while True:
         new_destination = folder / f"{stem}_{counter}{suffix}"
+
         if not new_destination.exists():
             return new_destination, True
+
         counter += 1
 
 
@@ -93,19 +113,16 @@ def scan_zip(zip_path):
     result = ZipScanResult()
 
     with zipfile.ZipFile(zip_path, "r") as archive:
-        for info in archive.infolist():
-            if info.is_dir():
+        for item in archive.namelist():
+            if item.endswith("/"):
                 continue
 
-            item = info.filename
             result.total += 1
 
             if is_photo(item):
                 result.photos += 1
-                result.media_size_bytes += info.file_size
             elif is_video(item):
                 result.videos += 1
-                result.media_size_bytes += info.file_size
             else:
                 result.other += 1
 
@@ -165,16 +182,22 @@ def show_email_import_screen(parent):
 
     instructions = ctk.CTkLabel(
         parent,
-        text="Choose a ZIP exported from Thunderbird, then extract photos and videos.",
+        text=(
+            "Choose a ZIP exported from Thunderbird, then extract photos and videos.\n"
+            "The saved Settings output folder is used automatically."
+        ),
         font=("Segoe UI", 16),
         justify="center",
-        wraplength=650,
+        wraplength=700,
     )
     instructions.pack(pady=(0, 10))
 
     results = ctk.CTkLabel(
         parent,
-        text="No ZIP selected yet.",
+        text=(
+            "No ZIP selected yet.\n\n"
+            f"Current output folder:\n{get_output_folder()}"
+        ),
         justify="left",
         font=("Segoe UI", 15),
         wraplength=720,
@@ -217,12 +240,16 @@ def show_email_import_screen(parent):
         except zipfile.BadZipFile:
             selected_zip["path"] = None
             scan_result["value"] = None
-            results.configure(text="That file is not a valid ZIP file. Please choose a different ZIP.")
+            results.configure(
+                text="That file is not a valid ZIP file. Please choose a different ZIP."
+            )
             return
         except Exception as error:
             selected_zip["path"] = None
             scan_result["value"] = None
-            results.configure(text=f"Could not scan the ZIP file.\n\nError: {error}")
+            results.configure(
+                text=f"Could not scan the ZIP file.\n\nError: {error}"
+            )
             return
 
         results.configure(
@@ -230,9 +257,9 @@ def show_email_import_screen(parent):
                 f"ZIP: {Path(zip_path).name}\n\n"
                 f"Photos found: {found.photos}\n"
                 f"Videos found: {found.videos}\n"
-                f"Other files: {found.other}\n"
-                f"Media size: {format_file_size(found.media_size_bytes)}\n\n"
+                f"Other files: {found.other}\n\n"
                 f"Total files: {found.total}\n\n"
+                f"Output folder:\n{get_output_folder()}\n\n"
                 "Ready to extract photos and videos."
             )
         )
@@ -248,7 +275,8 @@ def show_email_import_screen(parent):
                     f"Files checked: {current} of {total}\n"
                     f"Media files extracted: {extraction_result.extracted}\n"
                     f"Non-media files skipped: {extraction_result.skipped}\n"
-                    f"Duplicate names renamed: {extraction_result.renamed_duplicates}"
+                    f"Duplicate names renamed: "
+                    f"{extraction_result.renamed_duplicates}"
                 )
             )
 
@@ -262,10 +290,12 @@ def show_email_import_screen(parent):
                 results.configure(
                     text=(
                         "Extraction cancelled.\n\n"
-                        f"Media files extracted before cancel: {extraction_result.extracted}\n"
+                        f"Media files extracted before cancel: "
+                        f"{extraction_result.extracted}\n"
                         f"Non-media files skipped: {extraction_result.skipped}\n"
-                        f"Duplicate names renamed: {extraction_result.renamed_duplicates}\n\n"
-                        f"Output folder:\n{OUTPUT_FOLDER}"
+                        f"Duplicate names renamed: "
+                        f"{extraction_result.renamed_duplicates}\n\n"
+                        f"Output folder:\n{get_output_folder()}"
                     )
                 )
                 return
@@ -276,8 +306,9 @@ def show_email_import_screen(parent):
                     "✔ Extraction Complete\n\n"
                     f"Media files extracted: {extraction_result.extracted}\n"
                     f"Non-media files skipped: {extraction_result.skipped}\n"
-                    f"Duplicate names renamed: {extraction_result.renamed_duplicates}\n\n"
-                    f"Output folder:\n{OUTPUT_FOLDER}\n\n"
+                    f"Duplicate names renamed: "
+                    f"{extraction_result.renamed_duplicates}\n\n"
+                    f"Output folder:\n{get_output_folder()}\n\n"
                     "Use the Open Output Folder button when you want to view the files."
                 )
             )
@@ -302,13 +333,27 @@ def show_email_import_screen(parent):
 
         def worker():
             try:
-                extraction_result = extract_media_from_zip(zip_path, cancel_event, update_progress)
+                extraction_result = extract_media_from_zip(
+                    zip_path,
+                    cancel_event,
+                    update_progress,
+                )
             except zipfile.BadZipFile:
-                parent.after(0, lambda: results.configure(text="That file is no longer a valid ZIP file."))
+                parent.after(
+                    0,
+                    lambda: results.configure(
+                        text="That file is no longer a valid ZIP file."
+                    ),
+                )
                 parent.after(0, lambda: set_buttons(False))
                 return
             except Exception as error:
-                parent.after(0, lambda: results.configure(text=f"Extraction failed.\n\nError: {error}"))
+                parent.after(
+                    0,
+                    lambda: results.configure(
+                        text=f"Extraction failed.\n\nError: {error}"
+                    ),
+                )
                 parent.after(0, lambda: set_buttons(False))
                 return
 
@@ -320,7 +365,10 @@ def show_email_import_screen(parent):
     def cancel_extraction():
         cancel_event.set()
         safe_configure(cancel_button, state="disabled")
-        safe_configure(results, text="Cancelling after the current file finishes...")
+        safe_configure(
+            results,
+            text="Cancelling after the current file finishes...",
+        )
 
     choose_button = ctk.CTkButton(
         button_row,

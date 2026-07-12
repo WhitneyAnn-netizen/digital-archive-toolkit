@@ -8,6 +8,13 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
+try:
+    from PIL import ExifTags, Image, UnidentifiedImageError
+except ImportError:
+    ExifTags = None
+    Image = None
+    UnidentifiedImageError = OSError
+
 
 PHOTO_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp"
@@ -82,6 +89,113 @@ def safe_stat(path):
         return None
 
 
+
+def format_exif_datetime(value):
+    if not value:
+        return ""
+
+    value = str(value).strip()
+
+    for date_format in (
+        "%Y:%m:%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y:%m:%d",
+        "%Y-%m-%d",
+    ):
+        try:
+            parsed = datetime.strptime(value, date_format)
+            return parsed.strftime("%Y-%m-%d %I:%M:%S %p")
+        except ValueError:
+            continue
+
+    return value
+
+
+def gps_value_to_float(value):
+    try:
+        degrees = float(value[0])
+        minutes = float(value[1])
+        seconds = float(value[2])
+        return degrees + (minutes / 60.0) + (seconds / 3600.0)
+    except Exception:
+        return None
+
+
+def extract_gps_coordinates(gps_info):
+    if not gps_info or ExifTags is None:
+        return "", ""
+
+    decoded = {}
+
+    for key, value in gps_info.items():
+        tag_name = ExifTags.GPSTAGS.get(key, key)
+        decoded[tag_name] = value
+
+    latitude = gps_value_to_float(decoded.get("GPSLatitude"))
+    longitude = gps_value_to_float(decoded.get("GPSLongitude"))
+
+    if latitude is None or longitude is None:
+        return "", ""
+
+    if str(decoded.get("GPSLatitudeRef", "")).upper() == "S":
+        latitude *= -1
+
+    if str(decoded.get("GPSLongitudeRef", "")).upper() == "W":
+        longitude *= -1
+
+    return f"{latitude:.6f}", f"{longitude:.6f}"
+
+
+def read_photo_metadata(file_path):
+    metadata = {
+        "Capture Date": "",
+        "Camera Make": "",
+        "Camera Model": "",
+        "Width": "",
+        "Height": "",
+        "Orientation": "",
+        "Latitude": "",
+        "Longitude": "",
+    }
+
+    if Image is None:
+        return metadata
+
+    try:
+        with Image.open(file_path) as image:
+            metadata["Width"] = image.width
+            metadata["Height"] = image.height
+
+            exif = image.getexif()
+            if not exif:
+                return metadata
+
+            decoded = {}
+
+            for tag_id, value in exif.items():
+                tag_name = ExifTags.TAGS.get(tag_id, tag_id) if ExifTags else tag_id
+                decoded[tag_name] = value
+
+            capture_value = (
+                decoded.get("DateTimeOriginal")
+                or decoded.get("DateTimeDigitized")
+                or decoded.get("DateTime")
+            )
+
+            metadata["Capture Date"] = format_exif_datetime(capture_value)
+            metadata["Camera Make"] = str(decoded.get("Make", "")).strip()
+            metadata["Camera Model"] = str(decoded.get("Model", "")).strip()
+            metadata["Orientation"] = str(decoded.get("Orientation", "")).strip()
+
+            latitude, longitude = extract_gps_coordinates(decoded.get("GPSInfo"))
+            metadata["Latitude"] = latitude
+            metadata["Longitude"] = longitude
+
+    except (OSError, UnidentifiedImageError, ValueError, TypeError):
+        pass
+
+    return metadata
+
 def make_report_filename():
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     return f"metadata_report_{timestamp}.csv"
@@ -124,6 +238,21 @@ def scan_media_files(folder_path, cancel_event, progress_callback):
             created_timestamp = ""
             modified_timestamp = ""
 
+        photo_metadata = (
+            read_photo_metadata(file_path)
+            if get_media_type(file_path) == "Photo"
+            else {
+                "Capture Date": "",
+                "Camera Make": "",
+                "Camera Model": "",
+                "Width": "",
+                "Height": "",
+                "Orientation": "",
+                "Latitude": "",
+                "Longitude": "",
+            }
+        )
+
         rows.append({
             "File Path": str(file_path),
             "Folder": str(file_path.parent),
@@ -135,12 +264,150 @@ def scan_media_files(folder_path, cancel_event, progress_callback):
             "Size Readable": format_bytes(size_bytes),
             "Created Date": format_timestamp(created_timestamp),
             "Modified Date": format_timestamp(modified_timestamp),
+            "Capture Date": photo_metadata["Capture Date"],
+            "Camera Make": photo_metadata["Camera Make"],
+            "Camera Model": photo_metadata["Camera Model"],
+            "Width": photo_metadata["Width"],
+            "Height": photo_metadata["Height"],
+            "Orientation": photo_metadata["Orientation"],
+            "Latitude": photo_metadata["Latitude"],
+            "Longitude": photo_metadata["Longitude"],
         })
 
         progress_callback(index, total)
 
     return rows, cancel_event.is_set()
 
+
+
+def parse_report_date(value):
+    if not value:
+        return None
+
+    for date_format in (
+        "%Y-%m-%d %I:%M:%S %p",
+        "%Y-%m-%d",
+    ):
+        try:
+            return datetime.strptime(str(value), date_format)
+        except ValueError:
+            continue
+
+    return None
+
+
+def build_metadata_summary(rows):
+    summary = {
+        "photo_count": 0,
+        "video_count": 0,
+        "gps_count": 0,
+        "missing_capture_date_count": 0,
+        "missing_photo_exif_count": 0,
+        "readable_photo_exif_count": 0,
+        "earliest_capture_date": "",
+        "latest_capture_date": "",
+        "camera_models": [],
+        "extensions": [],
+        "duplicate_filenames": [],
+    }
+
+    capture_dates = []
+    camera_models = set()
+    extensions = set()
+    filename_counts = {}
+
+    for row in rows:
+        media_type = row.get("Media Type", "")
+        extension = row.get("Extension", "")
+        filename = row.get("File Name", "")
+
+        if media_type == "Photo":
+            summary["photo_count"] += 1
+
+            capture_date = row.get("Capture Date", "")
+            parsed_capture_date = parse_report_date(capture_date)
+
+            if parsed_capture_date:
+                capture_dates.append(parsed_capture_date)
+            else:
+                summary["missing_capture_date_count"] += 1
+
+            has_exif = any(
+                row.get(field, "")
+                for field in (
+                    "Capture Date",
+                    "Camera Make",
+                    "Camera Model",
+                    "Orientation",
+                    "Latitude",
+                    "Longitude",
+                )
+            )
+            if has_exif:
+                summary["readable_photo_exif_count"] += 1
+            else:
+                summary["missing_photo_exif_count"] += 1
+
+            if row.get("Latitude") and row.get("Longitude"):
+                summary["gps_count"] += 1
+
+            camera_make = str(row.get("Camera Make", "")).strip()
+            camera_model = str(row.get("Camera Model", "")).strip()
+            camera_label = " ".join(
+                part for part in (camera_make, camera_model) if part
+            ).strip()
+            if camera_label:
+                camera_models.add(camera_label)
+
+        elif media_type == "Video":
+            summary["video_count"] += 1
+
+        if extension:
+            extensions.add(extension)
+
+        if filename:
+            lowered_name = filename.lower()
+            filename_counts[lowered_name] = filename_counts.get(lowered_name, 0) + 1
+
+    if capture_dates:
+        earliest = min(capture_dates)
+        latest = max(capture_dates)
+        summary["earliest_capture_date"] = earliest.strftime("%Y-%m-%d")
+        summary["latest_capture_date"] = latest.strftime("%Y-%m-%d")
+
+    summary["camera_models"] = sorted(camera_models)
+    summary["extensions"] = sorted(extensions)
+    summary["duplicate_filenames"] = sorted(
+        name for name, count in filename_counts.items() if count > 1
+    )
+
+    return summary
+
+
+def format_summary_text(summary):
+    cameras = ", ".join(summary["camera_models"]) or "None found"
+    extensions = ", ".join(summary["extensions"]) or "None found"
+
+    if summary["earliest_capture_date"] and summary["latest_capture_date"]:
+        date_range = (
+            f"{summary['earliest_capture_date']} to "
+            f"{summary['latest_capture_date']}"
+        )
+    else:
+        date_range = "No capture dates found"
+
+    return (
+        f"Photos: {summary['photo_count']}\n"
+        f"Videos: {summary['video_count']}\n"
+        f"Capture date range: {date_range}\n"
+        f"Photos with readable EXIF: {summary['readable_photo_exif_count']}\n"
+        f"Photos without readable EXIF: {summary['missing_photo_exif_count']}\n"
+        f"Photos missing capture date: {summary['missing_capture_date_count']}\n"
+        f"GPS-tagged photos: {summary['gps_count']}\n"
+        f"Duplicate filenames: {len(summary['duplicate_filenames'])}\n"
+        f"Camera models: {cameras}\n"
+        f"File types: {extensions}"
+    )
 
 def write_metadata_report(rows, output_folder):
     output_path = ensure_output_folder(output_folder)
@@ -157,6 +424,14 @@ def write_metadata_report(rows, output_folder):
         "Size Readable",
         "Created Date",
         "Modified Date",
+        "Capture Date",
+        "Camera Make",
+        "Camera Model",
+        "Width",
+        "Height",
+        "Orientation",
+        "Latitude",
+        "Longitude",
     ]
 
     with open(report_path, "w", newline="", encoding="utf-8-sig") as csvfile:
@@ -165,6 +440,49 @@ def write_metadata_report(rows, output_folder):
 
         for row in rows:
             writer.writerow(row)
+
+        summary = build_metadata_summary(rows)
+
+        writer.writerow({})
+        writer.writerow({"File Name": "SUMMARY"})
+        writer.writerow({"File Name": "Photos", "Size Readable": summary["photo_count"]})
+        writer.writerow({"File Name": "Videos", "Size Readable": summary["video_count"]})
+        writer.writerow({
+            "File Name": "Earliest Capture Date",
+            "Capture Date": summary["earliest_capture_date"],
+        })
+        writer.writerow({
+            "File Name": "Latest Capture Date",
+            "Capture Date": summary["latest_capture_date"],
+        })
+        writer.writerow({
+            "File Name": "GPS-tagged Photos",
+            "Size Readable": summary["gps_count"],
+        })
+        writer.writerow({
+            "File Name": "Photos With Readable EXIF",
+            "Size Readable": summary["readable_photo_exif_count"],
+        })
+        writer.writerow({
+            "File Name": "Photos Without Readable EXIF",
+            "Size Readable": summary["missing_photo_exif_count"],
+        })
+        writer.writerow({
+            "File Name": "Photos Missing Capture Date",
+            "Size Readable": summary["missing_capture_date_count"],
+        })
+        writer.writerow({
+            "File Name": "Duplicate Filenames",
+            "Size Readable": len(summary["duplicate_filenames"]),
+        })
+        writer.writerow({
+            "File Name": "Camera Models",
+            "Camera Model": ", ".join(summary["camera_models"]),
+        })
+        writer.writerow({
+            "File Name": "File Types",
+            "Extension": ", ".join(summary["extensions"]),
+        })
 
     return report_path
 
@@ -189,8 +507,8 @@ def show_metadata_import_screen(parent):
     instructions = ctk.CTkLabel(
         parent,
         text=(
-            "Choose a folder to scan photo and video metadata basics.\n"
-            "This is read-only. It creates a CSV report and does not change your files."
+            "Choose a folder to scan photo and video metadata.\n"
+            "The CSV includes detailed metadata plus a summary of dates, cameras, GPS, and missing EXIF."
         ),
         font=("Segoe UI", 16),
         justify="center",
@@ -232,7 +550,7 @@ def show_metadata_import_screen(parent):
             text=(
                 f"Folder to scan:\n{folder_text}\n\n"
                 f"CSV output folder:\n{output_text}\n\n"
-                "Ready to scan metadata basics."
+                "Ready to scan file details and photo EXIF metadata."
             )
         )
 
@@ -304,13 +622,14 @@ def show_metadata_import_screen(parent):
             else:
                 report_text = "No report created because no media files were found."
 
+            summary = build_metadata_summary(rows)
+
             results.configure(
                 text=(
                     "✔ Metadata Scan Complete\n\n"
                     f"Media files found: {len(rows)}\n"
-                    f"Photos found: {photo_count}\n"
-                    f"Videos found: {video_count}\n"
                     f"Total media size: {format_bytes(total_size)}\n\n"
+                    f"{format_summary_text(summary)}\n\n"
                     f"CSV report:\n{report_text}\n\n"
                     "No files were changed."
                 )
