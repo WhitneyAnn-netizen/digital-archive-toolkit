@@ -8,6 +8,8 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
+from modules.settings import get_setting
+
 try:
     from PIL import ExifTags, Image, UnidentifiedImageError
 except ImportError:
@@ -24,22 +26,34 @@ VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".wmv", ".3gp"
 }
 
-OUTPUT_FOLDER = Path(r"C:\Archive\Projects\Digital Archive Toolkit\output")
-METADATA_OUTPUT = OUTPUT_FOLDER / "Metadata Reports"
+DEFAULT_OUTPUT_FOLDER = Path(r"C:\Archive\Projects\Digital Archive Toolkit\output")
 
 LAST_METADATA_FOLDER = {"path": str(Path.home())}
-LAST_OUTPUT_FOLDER = {"path": str(METADATA_OUTPUT)}
+
+def get_output_folder():
+    configured = get_setting("output_folder", str(DEFAULT_OUTPUT_FOLDER))
+    configured_path = Path(str(configured)).expanduser()
+
+    try:
+        return configured_path.resolve()
+    except OSError:
+        return configured_path
+
+def get_metadata_output_folder():
+    return get_output_folder() / "Metadata Reports"
+
+LAST_OUTPUT_FOLDER = {"path": None}
 
 
 def ensure_output_folder(folder_path=None):
-    output_path = Path(folder_path) if folder_path else METADATA_OUTPUT
+    output_path = Path(folder_path) if folder_path else get_metadata_output_folder()
     output_path.mkdir(parents=True, exist_ok=True)
     return output_path
 
 
 def open_folder(folder_path):
     output_path = ensure_output_folder(folder_path)
-    subprocess.Popen(["explorer", str(output_path)])
+    os.startfile(str(output_path))
 
 
 def is_media_file(path):
@@ -492,7 +506,7 @@ def show_metadata_import_screen(parent):
         widget.destroy()
 
     selected_folder = {"path": None}
-    selected_output_folder = {"path": str(METADATA_OUTPUT)}
+    selected_output_folder = {"path": None}
     last_report = {"path": None}
     scan_thread = {"thread": None}
     cancel_event = threading.Event()
@@ -508,7 +522,7 @@ def show_metadata_import_screen(parent):
         parent,
         text=(
             "Choose a folder to scan photo and video metadata.\n"
-            "The CSV includes detailed metadata plus a summary of dates, cameras, GPS, and missing EXIF."
+            "The saved Settings output folder is used automatically unless you choose a different one here."
         ),
         font=("Segoe UI", 16),
         justify="center",
@@ -518,7 +532,10 @@ def show_metadata_import_screen(parent):
 
     results = ctk.CTkLabel(
         parent,
-        text="No folder selected yet.",
+        text=(
+            "No folder selected yet.\n\n"
+            f"Current metadata reports folder:\n{get_metadata_output_folder()}"
+        ),
         justify="left",
         font=("Segoe UI", 15),
         wraplength=780,
@@ -544,7 +561,7 @@ def show_metadata_import_screen(parent):
 
     def show_ready_message():
         folder_text = selected_folder["path"] or "Not selected"
-        output_text = selected_output_folder["path"] or str(METADATA_OUTPUT)
+        output_text = selected_output_folder["path"] or str(get_metadata_output_folder())
 
         results.configure(
             text=(
@@ -569,8 +586,13 @@ def show_metadata_import_screen(parent):
         show_ready_message()
 
     def choose_output_folder():
+        initial_output = (
+            LAST_OUTPUT_FOLDER["path"]
+            or str(get_metadata_output_folder())
+        )
+
         folder_path = filedialog.askdirectory(
-            initialdir=LAST_OUTPUT_FOLDER["path"],
+            initialdir=initial_output,
             title="Choose Folder for Metadata CSV Report",
         )
 
@@ -639,15 +661,14 @@ def show_metadata_import_screen(parent):
 
     def scan_metadata():
         folder_path = selected_folder["path"]
-        output_folder = selected_output_folder["path"]
+        output_folder = (
+            selected_output_folder["path"]
+            or str(get_metadata_output_folder())
+        )
 
         if not folder_path:
             results.configure(text="Please choose a folder first.")
             return
-
-        if not output_folder:
-            selected_output_folder["path"] = str(METADATA_OUTPUT)
-            output_folder = selected_output_folder["path"]
 
         cancel_event.clear()
         progress_bar.set(0)
@@ -689,7 +710,10 @@ def show_metadata_import_screen(parent):
         results.configure(text="Cancelling metadata scan now...")
 
     def open_reports_folder():
-        folder_path = selected_output_folder["path"] or str(METADATA_OUTPUT)
+        folder_path = (
+            selected_output_folder["path"]
+            or str(get_metadata_output_folder())
+        )
         open_folder(folder_path)
 
     choose_button = ctk.CTkButton(
